@@ -33,6 +33,7 @@ _RUN_LOCK = threading.Lock()
 # Reversible Discover TTL cache registry.
 _ORIG_DISCOVER: Dict[str, Any] = {}
 _DISCOVER_CACHE: Dict[Tuple[Any, ...], Tuple[float, Any]] = {}
+_DISCOVER_CACHE_LOCK = threading.Lock()
 _DISCOVER_TTL_SECONDS: int = 6 * 3600
 _FORCE_REFRESH_DISCOVER: contextvars.ContextVar[bool] = contextvars.ContextVar(
     "_FORCE_REFRESH_DISCOVER",
@@ -143,13 +144,22 @@ def _evict_discover_cache_if_needed(now: float) -> None:
             _DISCOVER_CACHE.pop(k, None)
 
 
+def _unwrap_orig(fn: Any) -> Any:
+    while getattr(fn, "_metapreloader_wrapped", False):
+        nxt = getattr(fn, "__wrapped__", None)
+        if nxt is None or nxt is fn:
+            break
+        fn = nxt
+    return fn
+
+
 def _capture_discover_originals() -> None:
     if "tmdb" not in _ORIG_DISCOVER:
-        _ORIG_DISCOVER["tmdb"] = TmdbChain.async_tmdb_discover
+        _ORIG_DISCOVER["tmdb"] = _unwrap_orig(TmdbChain.async_tmdb_discover)
     if "douban" not in _ORIG_DISCOVER:
-        _ORIG_DISCOVER["douban"] = DoubanChain.async_douban_discover
+        _ORIG_DISCOVER["douban"] = _unwrap_orig(DoubanChain.async_douban_discover)
     if "bangumi" not in _ORIG_DISCOVER:
-        _ORIG_DISCOVER["bangumi"] = BangumiChain.async_discover
+        _ORIG_DISCOVER["bangumi"] = _unwrap_orig(BangumiChain.async_discover)
 
 
 def _wrap_discover_method(method_name: str, orig: Callable[..., Awaitable[Any]]) -> Callable[..., Awaitable[Any]]:
@@ -160,20 +170,23 @@ def _wrap_discover_method(method_name: str, orig: Callable[..., Awaitable[Any]])
         key = _build_discover_key(method_name, sig, chain_self, args, kwargs)
         now = time.monotonic()
         if not _FORCE_REFRESH_DISCOVER.get():
-            entry = _DISCOVER_CACHE.get(key)
-            if entry is not None:
-                exp, cached_val = entry
-                if now < exp:
-                    return list(cached_val)
-                _DISCOVER_CACHE.pop(key, None)
+            with _DISCOVER_CACHE_LOCK:
+                entry = _DISCOVER_CACHE.get(key)
+                if entry is not None:
+                    exp, cached_val = entry
+                    if now < exp:
+                        return list(cached_val)
+                    _DISCOVER_CACHE.pop(key, None)
 
         result = await orig(chain_self, *args, **kwargs)
         if result:
             now_done = time.monotonic()
-            _evict_discover_cache_if_needed(now_done)
-            _DISCOVER_CACHE[key] = (now_done + _DISCOVER_TTL_SECONDS, list(result))
+            with _DISCOVER_CACHE_LOCK:
+                _evict_discover_cache_if_needed(now_done)
+                _DISCOVER_CACHE[key] = (now_done + _DISCOVER_TTL_SECONDS, list(result))
         return result
 
+    wrapper._metapreloader_wrapped = True  # type: ignore[attr-defined]
     return wrapper
 
 
@@ -185,7 +198,7 @@ class MetaPreloader(_PluginBase):
     # 插件圖標
     plugin_icon = "https://raw.githubusercontent.com/fAfaqewfqaf/MoviePilot-MetaPreloader/main/icons/metapreloader.svg"
     # 插件版本
-    plugin_version = "1.2.0"
+    plugin_version = "1.2.1"
     # 插件作者
     plugin_author = "fAfaqewfqaf"
     # 作者主頁
@@ -221,7 +234,8 @@ class MetaPreloader(_PluginBase):
         global _STARTUP_TRIGGERED
         _capture_discover_originals()
         self.stop_service()
-        self._stop_event = threading.Event()
+        stop_event = threading.Event()
+        self._stop_event = stop_event
 
         if config is not None:
             self._enabled = bool(config.get("enabled", False))
@@ -244,16 +258,17 @@ class MetaPreloader(_PluginBase):
         if self._enabled and self._enable_discover:
             self._apply_discover_cache_patch()
         else:
-            _DISCOVER_CACHE.clear()
+            with _DISCOVER_CACHE_LOCK:
+                _DISCOVER_CACHE.clear()
 
         if self._onlyonce:
             self._onlyonce = False
             _STARTUP_TRIGGERED = True
             self.update_config(self._current_config())
-            self._schedule_once(delay_seconds=2, trigger_label="手動立即執行")
+            self._schedule_once(delay_seconds=2, trigger_label="手動立即執行", stop_event=stop_event)
         elif self._enabled and self._run_on_startup and not _STARTUP_TRIGGERED:
             _STARTUP_TRIGGERED = True
-            self._schedule_once(delay_seconds=self._startup_delay, trigger_label="啟動延遲")
+            self._schedule_once(delay_seconds=self._startup_delay, trigger_label="啟動延遲", stop_event=stop_event)
 
     def _apply_discover_cache_patch(self) -> None:
         global _DISCOVER_TTL_SECONDS
@@ -291,13 +306,18 @@ class MetaPreloader(_PluginBase):
             "detail_delay_ms": self._detail_delay_ms,
         }
 
-    def _schedule_once(self, delay_seconds: int, trigger_label: str) -> None:
+    def _schedule_once(
+        self,
+        delay_seconds: int,
+        trigger_label: str,
+        stop_event: Optional[threading.Event] = None,
+    ) -> None:
         tz = pytz.timezone(settings.TZ)
         self._scheduler = BackgroundScheduler(timezone=tz)
         run_at = datetime.now(tz=tz) + timedelta(seconds=delay_seconds)
         self._scheduler.add_job(
             func=self._run_preload,
-            args=[trigger_label],
+            args=[trigger_label, stop_event],
             trigger="date",
             run_date=run_at,
             name=f"中繼資料預載（{trigger_label}）",
@@ -306,14 +326,18 @@ class MetaPreloader(_PluginBase):
         logger.info(f"[中繼資料預載加速] 已排程於 {delay_seconds} 秒後執行（{trigger_label}）。")
 
     def _run_preload_cron(self) -> None:
-        self._run_preload("定時排程")
+        self._run_preload("定時排程", self._stop_event)
 
-    def _run_preload(self, trigger_label: str = "定時排程") -> None:
+    def _run_preload(
+        self,
+        trigger_label: str = "定時排程",
+        stop_event: Optional[threading.Event] = None,
+    ) -> None:
         if not _RUN_LOCK.acquire(blocking=False):
             logger.info(f"[中繼資料預載加速] 已有預載任務正在執行，略過本次觸發（{trigger_label}）。")
             return
         try:
-            asyncio.run(self._async_preload(trigger_label))
+            asyncio.run(self._async_preload(trigger_label, stop_event))
         except Exception as e:
             logger.error(f"[中繼資料預載加速] 執行過程發生未預期錯誤：{e}")
         finally:
@@ -437,20 +461,25 @@ class MetaPreloader(_PluginBase):
                 )
         return tasks
 
-    def _stopped(self) -> bool:
-        return self._stop_event is not None and self._stop_event.is_set()
+    def _stopped(self, stop_event: Optional[threading.Event] = None) -> bool:
+        ev = stop_event if stop_event is not None else self._stop_event
+        return ev is not None and ev.is_set()
 
-    async def _warm_images(self, image_urls: List[str]) -> Tuple[int, int]:
+    async def _warm_images(
+        self,
+        image_urls: List[str],
+        stop_event: Optional[threading.Event] = None,
+    ) -> Tuple[int, int]:
         sem = asyncio.Semaphore(6)
         ok_count = 0
         err_count = 0
 
         async def _fetch_one(url: str) -> None:
             nonlocal ok_count, err_count
-            if self._stopped():
+            if self._stopped(stop_event):
                 return
             async with sem:
-                if self._stopped():
+                if self._stopped(stop_event):
                     return
                 try:
                     resp = await fetch_image(url=url, use_cache=True)
@@ -468,6 +497,7 @@ class MetaPreloader(_PluginBase):
         self,
         targets: List[Tuple[int, Optional[MediaType], MediaSource, str]],
         seen_backdrops: set[str],
+        stop_event: Optional[threading.Event] = None,
     ) -> Tuple[int, int, int]:
         media_chain = MediaChain()
         targets_sorted = sorted(targets, key=lambda x: (x[0], x[3]))[: self._max_details]
@@ -477,7 +507,7 @@ class MetaPreloader(_PluginBase):
         delay_sec = self._detail_delay_ms / 1000.0
 
         for _, mtype, source, mid in targets_sorted:
-            if self._stopped():
+            if self._stopped(stop_event):
                 break
             try:
                 info = await media_chain.async_recognize_media(
@@ -488,7 +518,7 @@ class MetaPreloader(_PluginBase):
                 )
                 if info is not None:
                     ok_count += 1
-                    if self._preload_backdrops and not self._stopped():
+                    if self._preload_backdrops and not self._stopped(stop_event):
                         b_url = _normalize_image_url(_field(info, "backdrop_path"), tmdb_size="original")
                         if b_url and b_url not in seen_backdrops:
                             seen_backdrops.add(b_url)
@@ -502,11 +532,15 @@ class MetaPreloader(_PluginBase):
                     err_count += 1
             except Exception:
                 err_count += 1
-            if delay_sec > 0 and not self._stopped():
+            if delay_sec > 0 and not self._stopped(stop_event):
                 await asyncio.sleep(delay_sec)
         return ok_count, err_count, extra_backdrops
 
-    async def _async_preload(self, trigger_label: str) -> None:
+    async def _async_preload(
+        self,
+        trigger_label: str,
+        stop_event: Optional[threading.Event] = None,
+    ) -> None:
         started = time.monotonic()
         chain = RecommendChain()
         list_tasks = self._build_list_tasks(chain)
@@ -529,7 +563,7 @@ class MetaPreloader(_PluginBase):
 
         for label, fallback_source, fn, is_discover in list_tasks:
             for page in range(1, self._max_pages + 1):
-                if self._stopped():
+                if self._stopped(stop_event):
                     break
                 tok = _FORCE_REFRESH_DISCOVER.set(is_discover)
                 try:
@@ -555,20 +589,20 @@ class MetaPreloader(_PluginBase):
                     logger.warning(f"[中繼資料預載加速] 預載《{label}》第 {page} 頁失敗：{e}")
                 finally:
                     _FORCE_REFRESH_DISCOVER.reset(tok)
-            if self._stopped():
+            if self._stopped(stop_event):
                 break
 
         images_ok = 0
-        if self._preload_images and poster_urls and not self._stopped():
-            images_ok, _ = await self._warm_images(poster_urls)
+        if self._preload_images and poster_urls and not self._stopped(stop_event):
+            images_ok, _ = await self._warm_images(poster_urls, stop_event)
 
         backdrops_ok = 0
-        if self._preload_backdrops and backdrop_urls and not self._stopped():
-            backdrops_ok, _ = await self._warm_images(backdrop_urls)
+        if self._preload_backdrops and backdrop_urls and not self._stopped(stop_event):
+            backdrops_ok, _ = await self._warm_images(backdrop_urls, stop_event)
 
         details_ok = 0
-        if self._preload_details and self._max_details > 0 and detail_targets and not self._stopped():
-            details_ok, _, extra_backdrops = await self._warm_details(detail_targets, seen_backdrops)
+        if self._preload_details and self._max_details > 0 and detail_targets and not self._stopped(stop_event):
+            details_ok, _, extra_backdrops = await self._warm_details(detail_targets, seen_backdrops, stop_event)
             backdrops_ok += extra_backdrops
 
         elapsed = round(time.monotonic() - started, 1)
@@ -908,8 +942,10 @@ class MetaPreloader(_PluginBase):
             if self._enable_bangumi:
                 sources.append("Bangumi")
             src_str = " / ".join(sources) if sources else "無"
+            with _DISCOVER_CACHE_LOCK:
+                cache_count = len(_DISCOVER_CACHE)
             discover_str = (
-                f"開啟（快取 {self._discover_cache_hours} 小時，已快取 {len(_DISCOVER_CACHE)} 組）"
+                f"開啟（快取 {self._discover_cache_hours} 小時，已快取 {cache_count} 組）"
                 if self._enable_discover
                 else "關閉"
             )
