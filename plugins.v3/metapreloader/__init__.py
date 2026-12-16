@@ -50,15 +50,15 @@ def _normalize_media_type(raw_type: Any) -> Optional[MediaType]:
     return None
 
 
-def _normalize_poster_url(raw_poster: Any) -> Optional[str]:
-    if not raw_poster:
+def _normalize_image_url(raw_url: Any, tmdb_size: str = "w500") -> Optional[str]:
+    if not raw_url:
         return None
-    url = str(raw_poster).strip()
+    url = str(raw_url).strip()
     if not url:
         return None
     if url.startswith("/"):
         domain = str(getattr(settings, "TMDB_IMAGE_DOMAIN", "image.tmdb.org") or "image.tmdb.org").strip("/")
-        return f"https://{domain}/t/p/w500{url}"
+        return f"https://{domain}/t/p/{tmdb_size}{url}"
     if url.lower().startswith(("http://", "https://")):
         return url
     return None
@@ -93,7 +93,7 @@ class MetaPreloader(_PluginBase):
     # 插件圖標
     plugin_icon = "https://raw.githubusercontent.com/fAfaqewfqaf/MoviePilot-MetaPreloader/main/icons/metapreloader.svg"
     # 插件版本
-    plugin_version = "1.0.0"
+    plugin_version = "1.1.0"
     # 插件作者
     plugin_author = "fAfaqewfqaf"
     # 作者主頁
@@ -113,10 +113,11 @@ class MetaPreloader(_PluginBase):
     _enable_tmdb: bool = True
     _enable_douban: bool = True
     _enable_bangumi: bool = True
-    _max_pages: int = 2
+    _max_pages: int = 3
     _preload_images: bool = True
+    _preload_backdrops: bool = True
     _preload_details: bool = True
-    _max_details: int = 100
+    _max_details: int = 250
     _detail_delay_ms: int = 150
 
     _scheduler: Optional[BackgroundScheduler] = None
@@ -136,10 +137,11 @@ class MetaPreloader(_PluginBase):
             self._enable_tmdb = bool(config.get("enable_tmdb", True))
             self._enable_douban = bool(config.get("enable_douban", True))
             self._enable_bangumi = bool(config.get("enable_bangumi", True))
-            self._max_pages = _clamp_int(config.get("max_pages"), 2, 1, 5)
+            self._max_pages = _clamp_int(config.get("max_pages"), 3, 1, 10)
             self._preload_images = bool(config.get("preload_images", True))
+            self._preload_backdrops = bool(config.get("preload_backdrops", True))
             self._preload_details = bool(config.get("preload_details", True))
-            self._max_details = _clamp_int(config.get("max_details"), 100, 0, 500)
+            self._max_details = _clamp_int(config.get("max_details"), 250, 0, 1000)
             self._detail_delay_ms = _clamp_int(config.get("detail_delay_ms"), 150, 0, 2000)
 
         if self._onlyonce:
@@ -163,6 +165,7 @@ class MetaPreloader(_PluginBase):
             "enable_bangumi": self._enable_bangumi,
             "max_pages": self._max_pages,
             "preload_images": self._preload_images,
+            "preload_backdrops": self._preload_backdrops,
             "preload_details": self._preload_details,
             "max_details": self._max_details,
             "detail_delay_ms": self._detail_delay_ms,
@@ -255,11 +258,13 @@ class MetaPreloader(_PluginBase):
     async def _warm_details(
         self,
         targets: List[Tuple[int, Optional[MediaType], MediaSource, str]],
-    ) -> Tuple[int, int]:
+        seen_backdrops: set[str],
+    ) -> Tuple[int, int, int]:
         media_chain = MediaChain()
         targets_sorted = sorted(targets, key=lambda x: (x[0], x[3]))[: self._max_details]
         ok_count = 0
         err_count = 0
+        extra_backdrops = 0
         delay_sec = self._detail_delay_ms / 1000.0
 
         for _, mtype, source, mid in targets_sorted:
@@ -274,13 +279,23 @@ class MetaPreloader(_PluginBase):
                 )
                 if info is not None:
                     ok_count += 1
+                    if self._preload_backdrops and not self._stopped():
+                        b_url = _normalize_image_url(_field(info, "backdrop_path"), tmdb_size="original")
+                        if b_url and b_url not in seen_backdrops:
+                            seen_backdrops.add(b_url)
+                            try:
+                                resp = await fetch_image(url=b_url, use_cache=True)
+                                if resp is not None:
+                                    extra_backdrops += 1
+                            except Exception:
+                                pass
                 else:
                     err_count += 1
             except Exception:
                 err_count += 1
             if delay_sec > 0 and not self._stopped():
                 await asyncio.sleep(delay_sec)
-        return ok_count, err_count
+        return ok_count, err_count, extra_backdrops
 
     async def _async_preload(self, trigger_label: str) -> None:
         started = time.monotonic()
@@ -298,6 +313,8 @@ class MetaPreloader(_PluginBase):
         lists_err = 0
         seen_posters: set[str] = set()
         poster_urls: List[str] = []
+        seen_backdrops: set[str] = set()
+        backdrop_urls: List[str] = []
         seen_targets: set[Tuple[str, str]] = set()
         detail_targets: List[Tuple[int, Optional[MediaType], MediaSource, str]] = []
 
@@ -309,10 +326,14 @@ class MetaPreloader(_PluginBase):
                     items = await fn(page) or []
                     lists_ok += 1
                     for item in items:
-                        poster = _normalize_poster_url(_field(item, "poster_path"))
+                        poster = _normalize_image_url(_field(item, "poster_path"), tmdb_size="w500")
                         if poster and poster not in seen_posters:
                             seen_posters.add(poster)
                             poster_urls.append(poster)
+                        backdrop = _normalize_image_url(_field(item, "backdrop_path"), tmdb_size="original")
+                        if backdrop and backdrop not in seen_backdrops:
+                            seen_backdrops.add(backdrop)
+                            backdrop_urls.append(backdrop)
                         target = _extract_detail_target(item, fallback_source)
                         if target:
                             key = (target[2].value, target[3])
@@ -329,9 +350,14 @@ class MetaPreloader(_PluginBase):
         if self._preload_images and poster_urls and not self._stopped():
             images_ok, _ = await self._warm_images(poster_urls)
 
+        backdrops_ok = 0
+        if self._preload_backdrops and backdrop_urls and not self._stopped():
+            backdrops_ok, _ = await self._warm_images(backdrop_urls)
+
         details_ok = 0
         if self._preload_details and self._max_details > 0 and detail_targets and not self._stopped():
-            details_ok, _ = await self._warm_details(detail_targets)
+            details_ok, _, extra_backdrops = await self._warm_details(detail_targets, seen_backdrops)
+            backdrops_ok += extra_backdrops
 
         elapsed = round(time.monotonic() - started, 1)
         self._record_history(
@@ -339,13 +365,14 @@ class MetaPreloader(_PluginBase):
             lists_ok=lists_ok,
             lists_err=lists_err,
             images_ok=images_ok,
+            backdrops_ok=backdrops_ok,
             details_ok=details_ok,
             elapsed_s=elapsed,
         )
         logger.info(
             f"[中繼資料預載加速] 預載完成（{trigger_label}）："
             f"榜單成功 {lists_ok} 頁／失敗 {lists_err} 頁，海報 {images_ok}/{len(poster_urls)} 張，"
-            f"詳情 {details_ok} 筆，耗時 {elapsed} 秒。"
+            f"橫幅 {backdrops_ok} 張，詳情 {details_ok} 筆，耗時 {elapsed} 秒。"
         )
 
     def _record_history(
@@ -354,6 +381,7 @@ class MetaPreloader(_PluginBase):
         lists_ok: int,
         lists_err: int,
         images_ok: int,
+        backdrops_ok: int,
         details_ok: int,
         elapsed_s: float,
     ) -> None:
@@ -366,7 +394,7 @@ class MetaPreloader(_PluginBase):
             {
                 "trigger": trigger,
                 "lists": f"{lists_ok} 成功 / {lists_err} 失敗",
-                "images": images_ok,
+                "images": f"{images_ok} 海報 / {backdrops_ok} 橫幅",
                 "details": details_ok,
                 "elapsed": f"{elapsed_s}s",
                 "time": now_str,
@@ -501,7 +529,7 @@ class MetaPreloader(_PluginBase):
                         "content": [
                             {
                                 "component": "VCol",
-                                "props": {"cols": 12, "md": 6},
+                                "props": {"cols": 12, "md": 4},
                                 "content": [
                                     {
                                         "component": "VSwitch",
@@ -511,7 +539,17 @@ class MetaPreloader(_PluginBase):
                             },
                             {
                                 "component": "VCol",
-                                "props": {"cols": 12, "md": 6},
+                                "props": {"cols": 12, "md": 4},
+                                "content": [
+                                    {
+                                        "component": "VSwitch",
+                                        "props": {"model": "preload_backdrops", "label": "預載背景橫幅快取 (Backdrop)"},
+                                    }
+                                ],
+                            },
+                            {
+                                "component": "VCol",
+                                "props": {"cols": 12, "md": 4},
                                 "content": [
                                     {
                                         "component": "VSwitch",
@@ -532,9 +570,9 @@ class MetaPreloader(_PluginBase):
                                         "component": "VTextField",
                                         "props": {
                                             "model": "max_pages",
-                                            "label": "每榜單預載頁數（1–5）",
+                                            "label": "每榜單預載頁數（1–10）",
                                             "type": "number",
-                                            "placeholder": "2",
+                                            "placeholder": "3",
                                         },
                                     }
                                 ],
@@ -547,9 +585,9 @@ class MetaPreloader(_PluginBase):
                                         "component": "VTextField",
                                         "props": {
                                             "model": "max_details",
-                                            "label": "每次詳情預載上限（筆）",
+                                            "label": "每次詳情預載上限（0–1000 筆）",
                                             "type": "number",
-                                            "placeholder": "100",
+                                            "placeholder": "250",
                                         },
                                     }
                                 ],
@@ -583,7 +621,7 @@ class MetaPreloader(_PluginBase):
                                         "props": {
                                             "type": "info",
                                             "variant": "tonal",
-                                            "text": "會在啟動延遲或排程時自動預熱推薦／探索榜單、海報圖片快取（需開啟系統 GLOBAL_IMAGE_CACHE）與媒體詳情，以空間與背景請求換取介面秒開體驗。",
+                                            "text": "會在啟動延遲或排程時自動預熱推薦／探索榜單、海報／背景橫幅圖片快取（需開啟系統 GLOBAL_IMAGE_CACHE）與媒體詳情，以空間與背景請求換取介面秒開體驗。",
                                         },
                                     }
                                 ],
@@ -601,10 +639,11 @@ class MetaPreloader(_PluginBase):
             "enable_tmdb": True,
             "enable_douban": True,
             "enable_bangumi": True,
-            "max_pages": 2,
+            "max_pages": 3,
             "preload_images": True,
+            "preload_backdrops": True,
             "preload_details": True,
-            "max_details": 100,
+            "max_details": 250,
             "detail_delay_ms": 150,
         }
 
@@ -628,6 +667,7 @@ class MetaPreloader(_PluginBase):
             status_text = (
                 f"預載來源：{src_str}（各 {self._max_pages} 頁）｜"
                 f"海報快取：{'開啟' if self._preload_images else '關閉'}｜"
+                f"背景橫幅：{'開啟' if self._preload_backdrops else '關閉'}｜"
                 f"詳情快取：{'上限 ' + str(self._max_details) + ' 筆' if self._preload_details else '關閉'}｜"
                 f"排程：{self._cron}"
             )
@@ -666,7 +706,7 @@ class MetaPreloader(_PluginBase):
                                     "content": [
                                         {"component": "th", "props": {"class": "text-start ps-4"}, "text": "觸發方式"},
                                         {"component": "th", "props": {"class": "text-start ps-4"}, "text": "推薦榜單（頁）"},
-                                        {"component": "th", "props": {"class": "text-start ps-4"}, "text": "海報快取數"},
+                                        {"component": "th", "props": {"class": "text-start ps-4"}, "text": "海報／橫幅快取"},
                                         {"component": "th", "props": {"class": "text-start ps-4"}, "text": "詳情預載數"},
                                         {"component": "th", "props": {"class": "text-start ps-4"}, "text": "耗時"},
                                         {"component": "th", "props": {"class": "text-start ps-4"}, "text": "完成時間"},
