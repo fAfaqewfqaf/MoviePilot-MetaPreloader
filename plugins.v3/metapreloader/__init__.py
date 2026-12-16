@@ -1,5 +1,9 @@
 import asyncio
+import contextvars
 from datetime import datetime, timedelta
+from enum import Enum
+from functools import wraps
+import inspect
 import threading
 import time
 from typing import Any, Awaitable, Callable, Dict, List, Optional, Tuple
@@ -9,18 +13,31 @@ from apscheduler.triggers.cron import CronTrigger
 import pytz
 
 from app.api.endpoints.system import fetch_image
+from app.chain.bangumi import BangumiChain
+from app.chain.douban import DoubanChain
 from app.chain.media import MediaChain
 from app.chain.recommend import RecommendChain
+from app.chain.tmdb import TmdbChain
 from app.plugins import _PluginBase
 from app.schemas.types import MediaSource, MediaType
 from app.sdk.config import settings
 from app.sdk.logging import logger
 
 MAX_HISTORY = 20
+MAX_DISCOVER_CACHE = 512
 
 # Track one-time startup preload per container lifecycle and guard concurrent runs across reloads.
 _STARTUP_TRIGGERED = False
 _RUN_LOCK = threading.Lock()
+
+# Reversible Discover TTL cache registry.
+_ORIG_DISCOVER: Dict[str, Any] = {}
+_DISCOVER_CACHE: Dict[Tuple[Any, ...], Tuple[float, Any]] = {}
+_DISCOVER_TTL_SECONDS: int = 6 * 3600
+_FORCE_REFRESH_DISCOVER: contextvars.ContextVar[bool] = contextvars.ContextVar(
+    "_FORCE_REFRESH_DISCOVER",
+    default=False,
+)
 
 
 def _clamp_int(val: Any, default: int, low: int, high: int) -> int:
@@ -85,15 +102,90 @@ def _extract_detail_target(
     return None
 
 
+def _freeze_value(val: Any) -> Any:
+    if isinstance(val, Enum):
+        return val.value
+    if isinstance(val, dict):
+        return tuple(sorted((str(k), _freeze_value(v)) for k, v in val.items()))
+    if isinstance(val, (list, tuple)):
+        return tuple(_freeze_value(v) for v in val)
+    if isinstance(val, set):
+        return tuple(sorted(_freeze_value(v) for v in val))
+    return val
+
+
+def _build_discover_key(
+    method_name: str,
+    sig: inspect.Signature,
+    chain_self: Any,
+    args: Tuple[Any, ...],
+    kwargs: Dict[str, Any],
+) -> Tuple[Any, ...]:
+    bound = sig.bind_partial(chain_self, *args, **kwargs)
+    bound.apply_defaults()
+    items = []
+    for k, v in bound.arguments.items():
+        if k == "self":
+            continue
+        items.append((k, _freeze_value(v)))
+    return (method_name, tuple(items))
+
+
+def _evict_discover_cache_if_needed(now: float) -> None:
+    if len(_DISCOVER_CACHE) < MAX_DISCOVER_CACHE:
+        return
+    expired = [k for k, (exp, _) in _DISCOVER_CACHE.items() if now >= exp]
+    for k in expired:
+        _DISCOVER_CACHE.pop(k, None)
+    if len(_DISCOVER_CACHE) >= MAX_DISCOVER_CACHE:
+        oldest = sorted(_DISCOVER_CACHE.items(), key=lambda kv: kv[1][0])[: max(1, MAX_DISCOVER_CACHE // 4)]
+        for k, _ in oldest:
+            _DISCOVER_CACHE.pop(k, None)
+
+
+def _capture_discover_originals() -> None:
+    if "tmdb" not in _ORIG_DISCOVER:
+        _ORIG_DISCOVER["tmdb"] = TmdbChain.async_tmdb_discover
+    if "douban" not in _ORIG_DISCOVER:
+        _ORIG_DISCOVER["douban"] = DoubanChain.async_douban_discover
+    if "bangumi" not in _ORIG_DISCOVER:
+        _ORIG_DISCOVER["bangumi"] = BangumiChain.async_discover
+
+
+def _wrap_discover_method(method_name: str, orig: Callable[..., Awaitable[Any]]) -> Callable[..., Awaitable[Any]]:
+    sig = inspect.signature(orig)
+
+    @wraps(orig)
+    async def wrapper(chain_self: Any, *args: Any, **kwargs: Any) -> Any:
+        key = _build_discover_key(method_name, sig, chain_self, args, kwargs)
+        now = time.monotonic()
+        if not _FORCE_REFRESH_DISCOVER.get():
+            entry = _DISCOVER_CACHE.get(key)
+            if entry is not None:
+                exp, cached_val = entry
+                if now < exp:
+                    return list(cached_val)
+                _DISCOVER_CACHE.pop(key, None)
+
+        result = await orig(chain_self, *args, **kwargs)
+        if result:
+            now_done = time.monotonic()
+            _evict_discover_cache_if_needed(now_done)
+            _DISCOVER_CACHE[key] = (now_done + _DISCOVER_TTL_SECONDS, list(result))
+        return result
+
+    return wrapper
+
+
 class MetaPreloader(_PluginBase):
     # 插件名稱
     plugin_name = "中繼資料預載加速"
     # 插件描述
-    plugin_desc = "啟動延遲與定時預載 TMDB／豆瓣／Bangumi 推薦榜單、海報圖片快取與媒體詳情，大幅提升瀏覽與點開速度。"
+    plugin_desc = "啟動延遲與定時預載 TMDB／豆瓣／Bangumi 推薦與探索榜單、海報／橫幅圖片快取與媒體詳情，並為「探索」頁面加上快取加速。"
     # 插件圖標
     plugin_icon = "https://raw.githubusercontent.com/fAfaqewfqaf/MoviePilot-MetaPreloader/main/icons/metapreloader.svg"
     # 插件版本
-    plugin_version = "1.1.0"
+    plugin_version = "1.2.0"
     # 插件作者
     plugin_author = "fAfaqewfqaf"
     # 作者主頁
@@ -113,6 +205,8 @@ class MetaPreloader(_PluginBase):
     _enable_tmdb: bool = True
     _enable_douban: bool = True
     _enable_bangumi: bool = True
+    _enable_discover: bool = True
+    _discover_cache_hours: int = 6
     _max_pages: int = 3
     _preload_images: bool = True
     _preload_backdrops: bool = True
@@ -125,6 +219,7 @@ class MetaPreloader(_PluginBase):
 
     def init_plugin(self, config: Optional[dict] = None) -> None:
         global _STARTUP_TRIGGERED
+        _capture_discover_originals()
         self.stop_service()
         self._stop_event = threading.Event()
 
@@ -137,12 +232,19 @@ class MetaPreloader(_PluginBase):
             self._enable_tmdb = bool(config.get("enable_tmdb", True))
             self._enable_douban = bool(config.get("enable_douban", True))
             self._enable_bangumi = bool(config.get("enable_bangumi", True))
+            self._enable_discover = bool(config.get("enable_discover", True))
+            self._discover_cache_hours = _clamp_int(config.get("discover_cache_hours"), 6, 1, 48)
             self._max_pages = _clamp_int(config.get("max_pages"), 3, 1, 10)
             self._preload_images = bool(config.get("preload_images", True))
             self._preload_backdrops = bool(config.get("preload_backdrops", True))
             self._preload_details = bool(config.get("preload_details", True))
             self._max_details = _clamp_int(config.get("max_details"), 250, 0, 1000)
             self._detail_delay_ms = _clamp_int(config.get("detail_delay_ms"), 150, 0, 2000)
+
+        if self._enabled and self._enable_discover:
+            self._apply_discover_cache_patch()
+        else:
+            _DISCOVER_CACHE.clear()
 
         if self._onlyonce:
             self._onlyonce = False
@@ -152,6 +254,22 @@ class MetaPreloader(_PluginBase):
         elif self._enabled and self._run_on_startup and not _STARTUP_TRIGGERED:
             _STARTUP_TRIGGERED = True
             self._schedule_once(delay_seconds=self._startup_delay, trigger_label="啟動延遲")
+
+    def _apply_discover_cache_patch(self) -> None:
+        global _DISCOVER_TTL_SECONDS
+        _DISCOVER_TTL_SECONDS = self._discover_cache_hours * 3600
+        TmdbChain.async_tmdb_discover = _wrap_discover_method("tmdb_discover", _ORIG_DISCOVER["tmdb"])
+        DoubanChain.async_douban_discover = _wrap_discover_method("douban_discover", _ORIG_DISCOVER["douban"])
+        BangumiChain.async_discover = _wrap_discover_method("bangumi_discover", _ORIG_DISCOVER["bangumi"])
+        logger.info(f"[中繼資料預載加速] 已啟用「探索」頁面 TTL 快取（時效 {self._discover_cache_hours} 小時）。")
+
+    def _restore_discover_cache_patch(self) -> None:
+        if "tmdb" in _ORIG_DISCOVER:
+            TmdbChain.async_tmdb_discover = _ORIG_DISCOVER["tmdb"]
+        if "douban" in _ORIG_DISCOVER:
+            DoubanChain.async_douban_discover = _ORIG_DISCOVER["douban"]
+        if "bangumi" in _ORIG_DISCOVER:
+            BangumiChain.async_discover = _ORIG_DISCOVER["bangumi"]
 
     def _current_config(self) -> Dict[str, Any]:
         return {
@@ -163,6 +281,8 @@ class MetaPreloader(_PluginBase):
             "enable_tmdb": self._enable_tmdb,
             "enable_douban": self._enable_douban,
             "enable_bangumi": self._enable_bangumi,
+            "enable_discover": self._enable_discover,
+            "discover_cache_hours": self._discover_cache_hours,
             "max_pages": self._max_pages,
             "preload_images": self._preload_images,
             "preload_backdrops": self._preload_backdrops,
@@ -202,36 +322,125 @@ class MetaPreloader(_PluginBase):
     def _build_list_tasks(
         self,
         chain: RecommendChain,
-    ) -> List[Tuple[str, MediaSource, Callable[[int], Awaitable[Any]]]]:
-        tasks: List[Tuple[str, MediaSource, Callable[[int], Awaitable[Any]]]] = []
+    ) -> List[Tuple[str, MediaSource, Callable[[int], Awaitable[Any]], bool]]:
+        tasks: List[Tuple[str, MediaSource, Callable[[int], Awaitable[Any]], bool]] = []
         if self._enable_tmdb:
             tasks.extend(
                 [
-                    ("TMDB 流行趨勢", MediaSource.TMDB, lambda p: chain.async_tmdb_trending(page=p)),
-                    ("TMDB 熱門電影", MediaSource.TMDB, lambda p: chain.async_tmdb_movies(page=p)),
-                    ("TMDB 熱門劇集", MediaSource.TMDB, lambda p: chain.async_tmdb_tvs(page=p)),
+                    ("推薦｜TMDB 流行趨勢", MediaSource.TMDB, lambda p: chain.async_tmdb_trending(page=p), False),
+                    ("推薦｜TMDB 熱門電影", MediaSource.TMDB, lambda p: chain.async_tmdb_movies(page=p), False),
+                    ("推薦｜TMDB 熱門劇集", MediaSource.TMDB, lambda p: chain.async_tmdb_tvs(page=p), False),
                 ]
             )
         if self._enable_douban:
             tasks.extend(
                 [
-                    ("豆瓣正在熱映", MediaSource.Douban, lambda p: chain.async_douban_movie_showing(page=p)),
-                    ("豆瓣熱門電影", MediaSource.Douban, lambda p: chain.async_douban_movie_hot(page=p)),
-                    ("豆瓣熱門電視劇", MediaSource.Douban, lambda p: chain.async_douban_tv_hot(page=p)),
-                    ("豆瓣華語口碑劇集榜", MediaSource.Douban, lambda p: chain.async_douban_tv_weekly_chinese(page=p)),
-                    ("豆瓣全球口碑劇集榜", MediaSource.Douban, lambda p: chain.async_douban_tv_weekly_global(page=p)),
-                    ("豆瓣熱門動畫", MediaSource.Douban, lambda p: chain.async_douban_tv_animation(page=p)),
-                    ("豆瓣電影 Top250", MediaSource.Douban, lambda p: chain.async_douban_movie_top250(page=p)),
+                    ("推薦｜豆瓣正在熱映", MediaSource.Douban, lambda p: chain.async_douban_movie_showing(page=p), False),
+                    ("推薦｜豆瓣熱門電影", MediaSource.Douban, lambda p: chain.async_douban_movie_hot(page=p), False),
+                    ("推薦｜豆瓣熱門電視劇", MediaSource.Douban, lambda p: chain.async_douban_tv_hot(page=p), False),
+                    ("推薦｜豆瓣華語口碑劇集榜", MediaSource.Douban, lambda p: chain.async_douban_tv_weekly_chinese(page=p), False),
+                    ("推薦｜豆瓣全球口碑劇集榜", MediaSource.Douban, lambda p: chain.async_douban_tv_weekly_global(page=p), False),
+                    ("推薦｜豆瓣熱門動畫", MediaSource.Douban, lambda p: chain.async_douban_tv_animation(page=p), False),
+                    ("推薦｜豆瓣電影 Top250", MediaSource.Douban, lambda p: chain.async_douban_movie_top250(page=p), False),
                 ]
             )
         if self._enable_bangumi:
-            tasks.append(("Bangumi 每日放送", MediaSource.Bangumi, lambda p: chain.async_bangumi_calendar(page=p)))
+            tasks.append(("推薦｜Bangumi 每日放送", MediaSource.Bangumi, lambda p: chain.async_bangumi_calendar(page=p), False))
+
+        if self._enable_discover:
+            tmdb_chain = TmdbChain()
+            douban_chain = DoubanChain()
+            bgm_chain = BangumiChain()
+            if self._enable_tmdb:
+                tasks.extend(
+                    [
+                        (
+                            "探索｜TMDB 電影",
+                            MediaSource.TMDB,
+                            lambda p: tmdb_chain.async_tmdb_discover(
+                                mtype=MediaType.MOVIE,
+                                sort_by="popularity.desc",
+                                with_genres="",
+                                with_original_language="",
+                                with_keywords="",
+                                with_watch_providers="",
+                                vote_average=0.0,
+                                vote_count=0,
+                                release_date="",
+                                page=p,
+                            ),
+                            True,
+                        ),
+                        (
+                            "探索｜TMDB 劇集",
+                            MediaSource.TMDB,
+                            lambda p: tmdb_chain.async_tmdb_discover(
+                                mtype=MediaType.TV,
+                                sort_by="popularity.desc",
+                                with_genres="",
+                                with_original_language="",
+                                with_keywords="",
+                                with_watch_providers="",
+                                vote_average=0.0,
+                                vote_count=0,
+                                release_date="",
+                                page=p,
+                            ),
+                            True,
+                        ),
+                    ]
+                )
+            if self._enable_douban:
+                tasks.extend(
+                    [
+                        (
+                            "探索｜豆瓣電影",
+                            MediaSource.Douban,
+                            lambda p: douban_chain.async_douban_discover(
+                                mtype=MediaType.MOVIE,
+                                sort="R",
+                                tags="",
+                                page=p,
+                                count=30,
+                            ),
+                            True,
+                        ),
+                        (
+                            "探索｜豆瓣劇集",
+                            MediaSource.Douban,
+                            lambda p: douban_chain.async_douban_discover(
+                                mtype=MediaType.TV,
+                                sort="R",
+                                tags="",
+                                page=p,
+                                count=30,
+                            ),
+                            True,
+                        ),
+                    ]
+                )
+            if self._enable_bangumi:
+                tasks.append(
+                    (
+                        "探索｜Bangumi 番劇",
+                        MediaSource.Bangumi,
+                        lambda p: bgm_chain.async_discover(
+                            type=2,
+                            cat=None,
+                            sort="rank",
+                            year=None,
+                            limit=30,
+                            offset=(p - 1) * 30,
+                        ),
+                        True,
+                    )
+                )
         return tasks
 
     def _stopped(self) -> bool:
         return self._stop_event is not None and self._stop_event.is_set()
 
-    async def _warm_images(self, poster_urls: List[str]) -> Tuple[int, int]:
+    async def _warm_images(self, image_urls: List[str]) -> Tuple[int, int]:
         sem = asyncio.Semaphore(6)
         ok_count = 0
         err_count = 0
@@ -252,7 +461,7 @@ class MetaPreloader(_PluginBase):
                 except Exception:
                     err_count += 1
 
-        await asyncio.gather(*(_fetch_one(u) for u in poster_urls), return_exceptions=True)
+        await asyncio.gather(*(_fetch_one(u) for u in image_urls), return_exceptions=True)
         return ok_count, err_count
 
     async def _warm_details(
@@ -302,7 +511,7 @@ class MetaPreloader(_PluginBase):
         chain = RecommendChain()
         list_tasks = self._build_list_tasks(chain)
         if not list_tasks:
-            logger.warning("[中繼資料預載加速] 未啟用任何推薦來源，略過預載。")
+            logger.warning("[中繼資料預載加速] 未啟用任何推薦或探索來源，略過預載。")
             return
 
         logger.info(
@@ -318,10 +527,11 @@ class MetaPreloader(_PluginBase):
         seen_targets: set[Tuple[str, str]] = set()
         detail_targets: List[Tuple[int, Optional[MediaType], MediaSource, str]] = []
 
-        for label, fallback_source, fn in list_tasks:
+        for label, fallback_source, fn, is_discover in list_tasks:
             for page in range(1, self._max_pages + 1):
                 if self._stopped():
                     break
+                tok = _FORCE_REFRESH_DISCOVER.set(is_discover)
                 try:
                     items = await fn(page) or []
                     lists_ok += 1
@@ -342,7 +552,9 @@ class MetaPreloader(_PluginBase):
                                 detail_targets.append(target)
                 except Exception as e:
                     lists_err += 1
-                    logger.warning(f"[中繼資料預載加速] 預載榜單《{label}》第 {page} 頁失敗：{e}")
+                    logger.warning(f"[中繼資料預載加速] 預載《{label}》第 {page} 頁失敗：{e}")
+                finally:
+                    _FORCE_REFRESH_DISCOVER.reset(tok)
             if self._stopped():
                 break
 
@@ -505,21 +717,51 @@ class MetaPreloader(_PluginBase):
                                 "component": "VCol",
                                 "props": {"cols": 12, "md": 4},
                                 "content": [
-                                    {"component": "VSwitch", "props": {"model": "enable_tmdb", "label": "預載 TMDB 榜單"}}
+                                    {"component": "VSwitch", "props": {"model": "enable_tmdb", "label": "預載 TMDB 來源"}}
                                 ],
                             },
                             {
                                 "component": "VCol",
                                 "props": {"cols": 12, "md": 4},
                                 "content": [
-                                    {"component": "VSwitch", "props": {"model": "enable_douban", "label": "預載豆瓣榜單"}}
+                                    {"component": "VSwitch", "props": {"model": "enable_douban", "label": "預載豆瓣來源"}}
                                 ],
                             },
                             {
                                 "component": "VCol",
                                 "props": {"cols": 12, "md": 4},
                                 "content": [
-                                    {"component": "VSwitch", "props": {"model": "enable_bangumi", "label": "預載 Bangumi 榜單"}}
+                                    {"component": "VSwitch", "props": {"model": "enable_bangumi", "label": "預載 Bangumi 來源"}}
+                                ],
+                            },
+                        ],
+                    },
+                    {
+                        "component": "VRow",
+                        "content": [
+                            {
+                                "component": "VCol",
+                                "props": {"cols": 12, "md": 6},
+                                "content": [
+                                    {
+                                        "component": "VSwitch",
+                                        "props": {"model": "enable_discover", "label": "預載並快取「探索」頁面"},
+                                    }
+                                ],
+                            },
+                            {
+                                "component": "VCol",
+                                "props": {"cols": 12, "md": 6},
+                                "content": [
+                                    {
+                                        "component": "VTextField",
+                                        "props": {
+                                            "model": "discover_cache_hours",
+                                            "label": "探索快取時效（1–48 小時）",
+                                            "type": "number",
+                                            "placeholder": "6",
+                                        },
+                                    }
                                 ],
                             },
                         ],
@@ -621,7 +863,7 @@ class MetaPreloader(_PluginBase):
                                         "props": {
                                             "type": "info",
                                             "variant": "tonal",
-                                            "text": "會在啟動延遲或排程時自動預熱推薦／探索榜單、海報／背景橫幅圖片快取（需開啟系統 GLOBAL_IMAGE_CACHE）與媒體詳情，以空間與背景請求換取介面秒開體驗。",
+                                            "text": "會在啟動延遲或排程時預熱「推薦」與「探索」榜單、海報／背景橫幅圖片快取及媒體詳情；開啟「探索」快取後，瀏覽探索與篩選頁面也會由快取即時回應。",
                                         },
                                     }
                                 ],
@@ -639,6 +881,8 @@ class MetaPreloader(_PluginBase):
             "enable_tmdb": True,
             "enable_douban": True,
             "enable_bangumi": True,
+            "enable_discover": True,
+            "discover_cache_hours": 6,
             "max_pages": 3,
             "preload_images": True,
             "preload_backdrops": True,
@@ -653,7 +897,7 @@ class MetaPreloader(_PluginBase):
             history = []
 
         if not self._enabled:
-            status_text = "插件目前未啟用，不會在啟動或排程時自動預載。"
+            status_text = "插件目前未啟用，不會自動預載或加速探索快取。"
             alert_type = "warning"
         else:
             sources: List[str] = []
@@ -664,12 +908,17 @@ class MetaPreloader(_PluginBase):
             if self._enable_bangumi:
                 sources.append("Bangumi")
             src_str = " / ".join(sources) if sources else "無"
+            discover_str = (
+                f"開啟（快取 {self._discover_cache_hours} 小時，已快取 {len(_DISCOVER_CACHE)} 組）"
+                if self._enable_discover
+                else "關閉"
+            )
             status_text = (
                 f"預載來源：{src_str}（各 {self._max_pages} 頁）｜"
-                f"海報快取：{'開啟' if self._preload_images else '關閉'}｜"
-                f"背景橫幅：{'開啟' if self._preload_backdrops else '關閉'}｜"
-                f"詳情快取：{'上限 ' + str(self._max_details) + ' 筆' if self._preload_details else '關閉'}｜"
-                f"排程：{self._cron}"
+                f"探索加速：{discover_str}｜"
+                f"海報：{'開啟' if self._preload_images else '關閉'}｜"
+                f"橫幅：{'開啟' if self._preload_backdrops else '關閉'}｜"
+                f"詳情：{'上限 ' + str(self._max_details) + ' 筆' if self._preload_details else '關閉'}"
             )
             alert_type = "success"
 
@@ -705,7 +954,7 @@ class MetaPreloader(_PluginBase):
                                     "component": "tr",
                                     "content": [
                                         {"component": "th", "props": {"class": "text-start ps-4"}, "text": "觸發方式"},
-                                        {"component": "th", "props": {"class": "text-start ps-4"}, "text": "推薦榜單（頁）"},
+                                        {"component": "th", "props": {"class": "text-start ps-4"}, "text": "榜單（頁）"},
                                         {"component": "th", "props": {"class": "text-start ps-4"}, "text": "海報／橫幅快取"},
                                         {"component": "th", "props": {"class": "text-start ps-4"}, "text": "詳情預載數"},
                                         {"component": "th", "props": {"class": "text-start ps-4"}, "text": "耗時"},
@@ -734,6 +983,7 @@ class MetaPreloader(_PluginBase):
 
     def stop_service(self) -> None:
         try:
+            self._restore_discover_cache_patch()
             if self._stop_event:
                 self._stop_event.set()
             if self._scheduler:
