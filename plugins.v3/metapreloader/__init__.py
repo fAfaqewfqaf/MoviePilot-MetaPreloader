@@ -196,9 +196,9 @@ class MetaPreloader(_PluginBase):
     # 插件描述
     plugin_desc = "啟動延遲與定時預載 TMDB／豆瓣／Bangumi 推薦與探索榜單、海報／橫幅圖片快取與媒體詳情，並為「探索」頁面加上快取加速。"
     # 插件圖標
-    plugin_icon = "https://raw.githubusercontent.com/fAfaqewfqaf/MoviePilot-MetaPreloader/main/icons/metapreloader.svg"
+    plugin_icon = "https://raw.githubusercontent.com/fAfaqewfqaf/MoviePilot-MetaPreloader/main/icons/metapreloader.png"
     # 插件版本
-    plugin_version = "1.2.1"
+    plugin_version = "1.2.2"
     # 插件作者
     plugin_author = "fAfaqewfqaf"
     # 作者主頁
