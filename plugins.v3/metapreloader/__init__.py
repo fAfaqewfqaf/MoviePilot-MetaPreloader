@@ -19,7 +19,7 @@ from app.chain.media import MediaChain
 from app.chain.recommend import RecommendChain
 from app.chain.tmdb import TmdbChain
 from app.plugins import _PluginBase
-from app.schemas.types import MediaSource, MediaType
+from app.schemas.types import MediaSource, MediaType, NotificationType
 from app.sdk.config import settings
 from app.sdk.logging import logger
 
@@ -29,6 +29,8 @@ MAX_DISCOVER_CACHE = 512
 # Track one-time startup preload per container lifecycle and guard concurrent runs across reloads.
 _STARTUP_TRIGGERED = False
 _RUN_LOCK = threading.Lock()
+_FAILSAFE_LOCK = threading.Lock()
+_STRUCTURAL_ERRORS = (AttributeError, TypeError, ImportError)
 
 # Reversible Discover TTL cache registry.
 _ORIG_DISCOVER: Dict[str, Any] = {}
@@ -162,28 +164,41 @@ def _capture_discover_originals() -> None:
         _ORIG_DISCOVER["bangumi"] = _unwrap_orig(BangumiChain.async_discover)
 
 
-def _wrap_discover_method(method_name: str, orig: Callable[..., Awaitable[Any]]) -> Callable[..., Awaitable[Any]]:
+def _wrap_discover_method(
+    method_name: str,
+    orig: Callable[..., Awaitable[Any]],
+    on_structural_error: Optional[Callable[[str], None]] = None,
+) -> Callable[..., Awaitable[Any]]:
     sig = inspect.signature(orig)
 
     @wraps(orig)
     async def wrapper(chain_self: Any, *args: Any, **kwargs: Any) -> Any:
-        key = _build_discover_key(method_name, sig, chain_self, args, kwargs)
-        now = time.monotonic()
-        if not _FORCE_REFRESH_DISCOVER.get():
-            with _DISCOVER_CACHE_LOCK:
-                entry = _DISCOVER_CACHE.get(key)
-                if entry is not None:
-                    exp, cached_val = entry
-                    if now < exp:
-                        return list(cached_val)
-                    _DISCOVER_CACHE.pop(key, None)
+        try:
+            key = _build_discover_key(method_name, sig, chain_self, args, kwargs)
+            now = time.monotonic()
+            if not _FORCE_REFRESH_DISCOVER.get():
+                with _DISCOVER_CACHE_LOCK:
+                    entry = _DISCOVER_CACHE.get(key)
+                    if entry is not None:
+                        exp, cached_val = entry
+                        if now < exp:
+                            return list(cached_val)
+                        _DISCOVER_CACHE.pop(key, None)
+        except _STRUCTURAL_ERRORS as err:
+            if on_structural_error is not None:
+                on_structural_error(f"探索快取鍵建置結構異常（{method_name}）：{err}")
+            return await orig(chain_self, *args, **kwargs)
 
         result = await orig(chain_self, *args, **kwargs)
-        if result:
-            now_done = time.monotonic()
-            with _DISCOVER_CACHE_LOCK:
-                _evict_discover_cache_if_needed(now_done)
-                _DISCOVER_CACHE[key] = (now_done + _DISCOVER_TTL_SECONDS, list(result))
+        try:
+            if result:
+                now_done = time.monotonic()
+                with _DISCOVER_CACHE_LOCK:
+                    _evict_discover_cache_if_needed(now_done)
+                    _DISCOVER_CACHE[key] = (now_done + _DISCOVER_TTL_SECONDS, list(result))
+        except _STRUCTURAL_ERRORS as err:
+            if on_structural_error is not None:
+                on_structural_error(f"探索快取寫入結構異常（{method_name}）：{err}")
         return result
 
     wrapper._metapreloader_wrapped = True  # type: ignore[attr-defined]
@@ -198,7 +213,7 @@ class MetaPreloader(_PluginBase):
     # 插件圖標
     plugin_icon = "https://raw.githubusercontent.com/fAfaqewfqaf/MoviePilot-MetaPreloader/main/icons/metapreloader.png"
     # 插件版本
-    plugin_version = "1.2.2"
+    plugin_version = "1.2.3"
     # 插件作者
     plugin_author = "fAfaqewfqaf"
     # 作者主頁
@@ -229,10 +244,40 @@ class MetaPreloader(_PluginBase):
 
     _scheduler: Optional[BackgroundScheduler] = None
     _stop_event: Optional[threading.Event] = None
+    _failsafe_tripped: bool = False
+
+    def _trigger_failsafe(self, reason: str) -> None:
+        with _FAILSAFE_LOCK:
+            if self._failsafe_tripped:
+                return
+            self._failsafe_tripped = True
+
+        logger.error(f"[中繼資料預載加速] {reason}，啟動 Fail-Safe 自動還原並關閉插件。")
+        self.stop_service()
+        self._enabled = False
+        self._onlyonce = False
+        try:
+            self.update_config(self._current_config())
+        except Exception as err:
+            logger.error(f"[中繼資料預載加速] Fail-Safe 持久化開關狀態失敗：{err}")
+
+        now_str = datetime.now(tz=pytz.timezone(settings.TZ)).strftime("%Y-%m-%d %H:%M:%S")
+        self.save_data("last_error", f"{now_str}｜{reason}")
+        try:
+            self.post_message(
+                mtype=NotificationType.Plugin,
+                title=f"⚠️ {self.plugin_name} 已觸發 Fail-Safe 自動停用",
+                text=(
+                    f"原因：{reason}\n時間：{now_str}\n\n"
+                    "已自動還原探索快取補丁並關閉插件，以保護 MoviePilot 本體正常運作。"
+                    "請檢查版本相容性後再手動重新啟用。"
+                ),
+            )
+        except Exception as err:
+            logger.warning(f"[中繼資料預載加速] Fail-Safe 通知推播失敗：{err}")
 
     def init_plugin(self, config: Optional[dict] = None) -> None:
         global _STARTUP_TRIGGERED
-        _capture_discover_originals()
         self.stop_service()
         stop_event = threading.Event()
         self._stop_event = stop_event
@@ -255,9 +300,32 @@ class MetaPreloader(_PluginBase):
             self._max_details = _clamp_int(config.get("max_details"), 250, 0, 1000)
             self._detail_delay_ms = _clamp_int(config.get("detail_delay_ms"), 150, 0, 2000)
 
-        if self._enabled and self._enable_discover:
-            self._apply_discover_cache_patch()
+        if self._enabled:
+            self._failsafe_tripped = False
+            try:
+                _capture_discover_originals()
+                for k in ("tmdb", "douban", "bangumi"):
+                    if not callable(_ORIG_DISCOVER.get(k)):
+                        raise AttributeError(f"探索方法 {k} 不可用或非可呼叫物件")
+            except Exception as err:
+                self._trigger_failsafe(f"啟動檢查探索介面失敗（可能與 MoviePilot 版本不相容）：{err}")
+                return
+
+            if self._enable_discover:
+                try:
+                    self._apply_discover_cache_patch()
+                except Exception as err:
+                    self._trigger_failsafe(f"套用探索快取補丁失敗：{err}")
+                    return
+            else:
+                with _DISCOVER_CACHE_LOCK:
+                    _DISCOVER_CACHE.clear()
+            self.save_data("last_error", "")
         else:
+            try:
+                _capture_discover_originals()
+            except Exception:
+                pass
             with _DISCOVER_CACHE_LOCK:
                 _DISCOVER_CACHE.clear()
 
@@ -265,7 +333,10 @@ class MetaPreloader(_PluginBase):
             self._onlyonce = False
             _STARTUP_TRIGGERED = True
             self.update_config(self._current_config())
-            self._schedule_once(delay_seconds=2, trigger_label="手動立即執行", stop_event=stop_event)
+            if self._enabled:
+                self._schedule_once(delay_seconds=2, trigger_label="手動立即執行", stop_event=stop_event)
+            else:
+                logger.info("[中繼資料預載加速] 插件目前未啟用，已重設「立即執行一次」並略過預載。")
         elif self._enabled and self._run_on_startup and not _STARTUP_TRIGGERED:
             _STARTUP_TRIGGERED = True
             self._schedule_once(delay_seconds=self._startup_delay, trigger_label="啟動延遲", stop_event=stop_event)
@@ -273,9 +344,10 @@ class MetaPreloader(_PluginBase):
     def _apply_discover_cache_patch(self) -> None:
         global _DISCOVER_TTL_SECONDS
         _DISCOVER_TTL_SECONDS = self._discover_cache_hours * 3600
-        TmdbChain.async_tmdb_discover = _wrap_discover_method("tmdb_discover", _ORIG_DISCOVER["tmdb"])
-        DoubanChain.async_douban_discover = _wrap_discover_method("douban_discover", _ORIG_DISCOVER["douban"])
-        BangumiChain.async_discover = _wrap_discover_method("bangumi_discover", _ORIG_DISCOVER["bangumi"])
+        on_err = self._trigger_failsafe
+        TmdbChain.async_tmdb_discover = _wrap_discover_method("tmdb_discover", _ORIG_DISCOVER["tmdb"], on_err)
+        DoubanChain.async_douban_discover = _wrap_discover_method("douban_discover", _ORIG_DISCOVER["douban"], on_err)
+        BangumiChain.async_discover = _wrap_discover_method("bangumi_discover", _ORIG_DISCOVER["bangumi"], on_err)
         logger.info(f"[中繼資料預載加速] 已啟用「探索」頁面 TTL 快取（時效 {self._discover_cache_hours} 小時）。")
 
     def _restore_discover_cache_patch(self) -> None:
@@ -542,8 +614,12 @@ class MetaPreloader(_PluginBase):
         stop_event: Optional[threading.Event] = None,
     ) -> None:
         started = time.monotonic()
-        chain = RecommendChain()
-        list_tasks = self._build_list_tasks(chain)
+        try:
+            chain = RecommendChain()
+            list_tasks = self._build_list_tasks(chain)
+        except _STRUCTURAL_ERRORS as err:
+            self._trigger_failsafe(f"預載任務建置結構異常：{err}")
+            return
         if not list_tasks:
             logger.warning("[中繼資料預載加速] 未啟用任何推薦或探索來源，略過預載。")
             return
@@ -584,6 +660,9 @@ class MetaPreloader(_PluginBase):
                             if key not in seen_targets:
                                 seen_targets.add(key)
                                 detail_targets.append(target)
+                except _STRUCTURAL_ERRORS as e:
+                    self._trigger_failsafe(f"預載《{label}》介面結構異常：{e}")
+                    return
                 except Exception as e:
                     lists_err += 1
                     logger.warning(f"[中繼資料預載加速] 預載《{label}》第 {page} 頁失敗：{e}")
@@ -926,6 +1005,7 @@ class MetaPreloader(_PluginBase):
         }
 
     def get_page(self) -> List[dict]:
+        last_error = str(self.get_data("last_error") or "")
         history = self.get_data("history") or []
         if not isinstance(history, list):
             history = []
@@ -974,9 +1054,22 @@ class MetaPreloader(_PluginBase):
             for item in history
         ]
 
-        content: List[dict] = [
+        content: List[dict] = []
+        if last_error:
+            content.append(
+                {
+                    "component": "VAlert",
+                    "props": {
+                        "type": "error",
+                        "variant": "tonal",
+                        "class": "mb-2",
+                        "text": f"Fail-Safe 已觸發並自動關閉插件：{last_error}",
+                    },
+                }
+            )
+        content.append(
             {"component": "VAlert", "props": {"type": alert_type, "variant": "tonal", "text": status_text}}
-        ]
+        )
         if rows:
             content.append(
                 {
